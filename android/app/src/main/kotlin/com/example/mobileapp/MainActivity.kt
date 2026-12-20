@@ -39,6 +39,32 @@ class MainActivity : FlutterFragmentActivity() {
 
   private var pendingPermResult: MethodChannel.Result? = null
   private var pendingPermGroup: String? = null
+  @Volatile
+  private var pendingDeepLinkPairCode: String = ""
+
+  private fun capturePairingCodeFromIntent(intent: Intent?) {
+    val data = intent?.data ?: return
+    if (data.scheme.equals("recovery-sentinel", ignoreCase = true) &&
+      data.host.equals("pair", ignoreCase = true)
+    ) {
+      val code = data.getQueryParameter("code")?.trim().orEmpty()
+      if (code.isNotEmpty()) {
+        pendingDeepLinkPairCode = code
+        emitEvent("PAIR_LINK [$code]", "PAIRING")
+      }
+    }
+  }
+
+  override fun onCreate(savedInstanceState: android.os.Bundle?) {
+    super.onCreate(savedInstanceState)
+    capturePairingCodeFromIntent(intent)
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    capturePairingCodeFromIntent(intent)
+  }
 
   private val settingsPermLauncher =
     registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
@@ -705,6 +731,91 @@ class MainActivity : FlutterFragmentActivity() {
             ioExecutor.execute {
               val email = prefs.getString(KEY_BOUND_EMAIL, "") ?: ""
               mainHandler.post { result.success(email) }
+            }
+          }
+          "consumePendingPairingCode" -> {
+            val code = pendingDeepLinkPairCode
+            pendingDeepLinkPairCode = ""
+            result.success(code)
+          }
+          "getDetectedSimNumbers" -> {
+            ioExecutor.execute {
+              val nums = LocationHelper.getDetectedSimNumbersList(applicationContext)
+              mainHandler.post { result.success(nums) }
+            }
+          }
+          "previewPairingSession" -> {
+            val code = (call.argument<String>("code") ?: "").trim()
+            ioExecutor.execute {
+              val res = LocationHelper.previewPairingSession(applicationContext, code)
+              mainHandler.post {
+                result.success(
+                  mapOf(
+                    "ok" to res.ok,
+                    "sessionId" to res.sessionId,
+                    "maskedEmail" to res.maskedEmail,
+                    "expiresAt" to res.expiresAt,
+                    "message" to res.message
+                  )
+                )
+              }
+            }
+          }
+          "startPairingEmailOtp" -> {
+            val code = (call.argument<String>("code") ?: "").trim()
+            val email = (call.argument<String>("email") ?: "").trim()
+            ioExecutor.execute {
+              val devId = getOrCreateDeviceId(applicationContext)
+              val response: Map<String, Any> = if (email.isEmpty() || !isValidEmail(email)) {
+                mapOf(
+                  "ok" to false,
+                  "email" to "",
+                  "deviceId" to devId,
+                  "message" to "Enter a valid email address"
+                )
+              } else {
+                val res = LocationHelper.startPairingEmailOtp(applicationContext, code, email)
+                mapOf(
+                  "ok" to res.ok,
+                  "email" to res.email,
+                  "deviceId" to res.deviceId,
+                  "message" to res.message
+                )
+              }
+              mainHandler.post { result.success(response) }
+            }
+          }
+          "completeDevicePairing" -> {
+            val otp = (call.argument<String>("otp") ?: "").trim()
+            val phone = (call.argument<String>("phoneNumber") ?: "").trim()
+            ioExecutor.execute {
+              val res = LocationHelper.completeDevicePairing(applicationContext, otp, phone)
+              if (res.ok) {
+                prefs.edit().putString(KEY_BOUND_EMAIL, res.email).apply()
+                LocationHelper.recordAndSyncEvent(
+                  applicationContext,
+                  "AUTH_LOGIN",
+                  "Website pairing verified & bound ${res.email} to ${res.deviceId} (phone_status=${res.phoneVerificationStatus})"
+                )
+                appendLog("Website pairing complete: ${res.email} | DeviceID: ${res.deviceId} | Phone:${res.phoneVerificationStatus}")
+                if (BuildConfig.IS_FULL_ADMIN) {
+                  FlavorAdminBridge.ensureCommandSyncScheduled(applicationContext)
+                  FlavorAdminBridge.startForegroundCommandPolling(applicationContext)
+                  FlavorAdminBridge.pollAndExecuteDeviceCommands(applicationContext)
+                }
+              }
+              mainHandler.post {
+                result.success(
+                  mapOf(
+                    "ok" to res.ok,
+                    "email" to res.email,
+                    "deviceId" to res.deviceId,
+                    "phoneNumber" to res.phoneNumber,
+                    "phoneVerificationStatus" to res.phoneVerificationStatus,
+                    "message" to res.message
+                  )
+                )
+              }
             }
           }
           "startLoginEmailOtp" -> {

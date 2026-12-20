@@ -127,8 +127,12 @@ class _RootSentinelShellState extends State<RootSentinelShell>
       if (!_heartbeatActive) {
         _stopIdleTrackingServices();
       }
-    } else if (state == AppLifecycleState.resumed && _isLoggedIn) {
-      _handleAppResumed();
+    } else if (state == AppLifecycleState.resumed) {
+      if (_isLoggedIn) {
+        _handleAppResumed();
+      } else {
+        _checkPendingPairingDeepLink();
+      }
     }
   }
 
@@ -294,6 +298,8 @@ class _RootSentinelShellState extends State<RootSentinelShell>
             _promptAppUnlock();
           }
         });
+      } else if (!_isLoggedIn) {
+        await _checkPendingPairingDeepLink();
       }
     } catch (e) {
       _showSnack(_formatChannelError(e, 'Init failed'));
@@ -358,6 +364,78 @@ class _RootSentinelShellState extends State<RootSentinelShell>
     }
     await Clipboard.setData(ClipboardData(text: _deviceId));
     _showSnack('Device ID copied');
+  }
+
+  Future<void> _checkPendingPairingDeepLink() async {
+    if (!mounted || _isLoggedIn || _busy) return;
+    try {
+      final raw = await _nativeChannel.invokeMethod<dynamic>(
+        'consumePendingPairingCode',
+      );
+      final code = raw?.toString().trim() ?? '';
+      if (code.isNotEmpty && mounted && !_isLoggedIn) {
+        await _openPairWithWebsiteDialog(initialCode: code);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _openPairWithWebsiteDialog({String initialCode = ''}) async {
+    if (!mounted || _busy) return;
+    if (!_disclosureAccepted) {
+      final consented = await _ensureCapabilityDisclosure('device_id');
+      if (!mounted || !consented) return;
+    }
+
+    final res = await showDialog<Map<String, dynamic>>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _PairWithWebsiteDialog(
+        nativeChannel: _nativeChannel,
+        initialCode: initialCode,
+        onSnack: _showSnack,
+      ),
+    );
+    if (!mounted || res == null) return;
+    final email = res['email']?.toString() ?? '';
+    final devId = res['deviceId']?.toString() ?? '';
+    final msg = res['message']?.toString() ?? '';
+    if (email.isEmpty) return;
+
+    final lockVerified = await _authenticateBiometric(
+      title: 'Confirm Device Pairing',
+      reason:
+          'Verify fingerprint, pattern, or PIN to lock this device to $email',
+    );
+    if (!mounted) return;
+    if (!lockVerified) {
+      await _nativeChannel.invokeMethod<dynamic>('logoutSingleGoogleEmail');
+      if (!mounted) return;
+      const lockErr =
+          'Phone lock verification is required to complete website pairing.';
+      setState(() {
+        _isLoggedIn = false;
+        _boundEmail = '';
+        _loginError = lockErr;
+      });
+      _showSnack(lockErr);
+      return;
+    }
+
+    FocusManager.instance.primaryFocus?.unfocus();
+    setState(() {
+      if (devId.isNotEmpty) _deviceId = devId;
+      _boundEmail = email;
+      _isLoggedIn = true;
+      _loginError = null;
+      _deviceIdUnlocked = false;
+      _navIndex = 0;
+    });
+    if (_isFullAdminFlavor) {
+      try {
+        await _nativeChannel.invokeMethod<dynamic>('pollDeviceCommands');
+      } catch (_) {}
+    }
+    _showSnack(msg.isNotEmpty ? msg : 'Device paired with website.');
   }
 
   Future<void> _openForgotMailDialog() async {
@@ -1656,6 +1734,30 @@ class _RootSentinelShellState extends State<RootSentinelShell>
                     ),
                   ),
                   const SizedBox(height: 8),
+                  OutlinedButton.icon(
+                    onPressed: _busy ? null : () => _openPairWithWebsiteDialog(),
+                    icon: const Icon(
+                      Icons.qr_code_2_rounded,
+                      size: 18,
+                      color: Color(0xFF00E5FF),
+                    ),
+                    label: const Text(
+                      'Pair with Website / Link Existing Account',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xFF00E5FF),
+                      ),
+                    ),
+                    style: OutlinedButton.styleFrom(
+                      side: const BorderSide(color: Color(0x5500E5FF)),
+                      padding: const EdgeInsets.symmetric(vertical: 11),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 6),
                   Center(
                     child: TextButton.icon(
                       onPressed: _busy ? null : _openForgotMailDialog,
@@ -2784,6 +2886,358 @@ class _LoginOtpDialogState extends State<_LoginOtpDialog> {
           onPressed: (_busy || _closing) ? null : _verifyOtp,
           child: Text(_busy ? 'VERIFYING...' : 'VERIFY & CONTINUE'),
         ),
+      ],
+    );
+  }
+}
+
+class _PairWithWebsiteDialog extends StatefulWidget {
+  final MethodChannel nativeChannel;
+  final String initialCode;
+  final void Function(String msg) onSnack;
+
+  const _PairWithWebsiteDialog({
+    required this.nativeChannel,
+    required this.initialCode,
+    required this.onSnack,
+  });
+
+  @override
+  State<_PairWithWebsiteDialog> createState() => _PairWithWebsiteDialogState();
+}
+
+class _PairWithWebsiteDialogState extends State<_PairWithWebsiteDialog> {
+  final TextEditingController _codeCtrl = TextEditingController();
+  final TextEditingController _emailCtrl = TextEditingController();
+  final TextEditingController _otpCtrl = TextEditingController();
+  final TextEditingController _phoneCtrl = TextEditingController();
+
+  int _step = 0; // 0: code, 1: email confirm, 2: OTP + optional phone
+  bool _busy = false;
+  bool _closing = false;
+  String _maskedEmail = '';
+  List<String> _detectedSims = [];
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    _codeCtrl.text = widget.initialCode;
+    _loadDetectedSims();
+    if (widget.initialCode.trim().isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _previewCode();
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _codeCtrl.dispose();
+    _emailCtrl.dispose();
+    _otpCtrl.dispose();
+    _phoneCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadDetectedSims() async {
+    try {
+      final raw = await widget.nativeChannel.invokeMethod<dynamic>(
+        'getDetectedSimNumbers',
+      );
+      if (!mounted || raw is! List) return;
+      final nums = raw
+          .map((e) => e.toString().trim())
+          .where((s) => s.isNotEmpty)
+          .toList();
+      setState(() {
+        _detectedSims = nums;
+        if (_phoneCtrl.text.trim().isEmpty && nums.isNotEmpty) {
+          _phoneCtrl.text = nums.first;
+        }
+      });
+    } catch (_) {}
+  }
+
+  void _safePop([Map<String, dynamic>? payload]) {
+    if (_closing || !mounted) return;
+    _closing = true;
+    FocusManager.instance.primaryFocus?.unfocus();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) Navigator.of(context).pop(payload);
+    });
+  }
+
+  Future<void> _previewCode() async {
+    final code = _codeCtrl.text.trim();
+    if (code.isEmpty) {
+      setState(() => _errorText = 'Enter the pairing code shown on the website.');
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _errorText = null;
+    });
+    try {
+      final raw = await widget.nativeChannel.invokeMethod<dynamic>(
+        'previewPairingSession',
+        {'code': code},
+      );
+      final res = raw is Map ? raw : const <dynamic, dynamic>{};
+      if (!mounted || _closing) return;
+      if (res['ok'] == true) {
+        setState(() {
+          _maskedEmail = res['maskedEmail']?.toString() ?? '';
+          _step = 1;
+        });
+      } else {
+        setState(
+          () => _errorText =
+              res['message']?.toString() ?? 'Invalid or expired pairing code.',
+        );
+      }
+    } catch (e) {
+      if (mounted && !_closing) {
+        setState(
+          () => _errorText = e is PlatformException
+              ? (e.message ?? 'Could not verify pairing code')
+              : 'Could not verify pairing code',
+        );
+      }
+    } finally {
+      if (mounted && !_closing) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _sendPairingOtp() async {
+    final code = _codeCtrl.text.trim();
+    final email = _emailCtrl.text.trim();
+    if (email.isEmpty || !email.contains('@')) {
+      setState(() => _errorText = 'Enter the full account email matching $_maskedEmail.');
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _errorText = null;
+    });
+    try {
+      final raw = await widget.nativeChannel.invokeMethod<dynamic>(
+        'startPairingEmailOtp',
+        {'code': code, 'email': email},
+      );
+      final res = raw is Map ? raw : const <dynamic, dynamic>{};
+      if (!mounted || _closing) return;
+      if (res['ok'] == true) {
+        widget.onSnack(res['message']?.toString() ?? 'OTP sent.');
+        setState(() => _step = 2);
+      } else {
+        setState(
+          () => _errorText =
+              res['message']?.toString() ?? 'Email does not match pairing code.',
+        );
+      }
+    } catch (e) {
+      if (mounted && !_closing) {
+        setState(
+          () => _errorText = e is PlatformException
+              ? (e.message ?? 'Failed to send pairing OTP')
+              : 'Failed to send pairing OTP',
+        );
+      }
+    } finally {
+      if (mounted && !_closing) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _confirmAndPair() async {
+    final otp = _otpCtrl.text.trim();
+    if (otp.length < 6) {
+      setState(() => _errorText = 'Enter the 6-digit OTP code from your email.');
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _errorText = null;
+    });
+    try {
+      final raw = await widget.nativeChannel.invokeMethod<dynamic>(
+        'completeDevicePairing',
+        {
+          'otp': otp,
+          'phoneNumber': _phoneCtrl.text.trim(),
+        },
+      );
+      final res = raw is Map ? raw : const <dynamic, dynamic>{};
+      if (!mounted || _closing) return;
+      if (res['ok'] == true) {
+        _safePop({
+          'email': res['email']?.toString() ?? '',
+          'deviceId': res['deviceId']?.toString() ?? '',
+          'phoneNumber': res['phoneNumber']?.toString() ?? '',
+          'phoneVerificationStatus':
+              res['phoneVerificationStatus']?.toString() ?? 'UNVERIFIED',
+          'message': res['message']?.toString() ?? 'Device paired.',
+        });
+      } else {
+        setState(
+          () => _errorText =
+              res['message']?.toString() ?? 'Unable to complete device pairing.',
+        );
+      }
+    } catch (e) {
+      if (mounted && !_closing) {
+        setState(
+          () => _errorText = e is PlatformException
+              ? (e.message ?? 'Device pairing failed')
+              : 'Device pairing failed',
+        );
+      }
+    } finally {
+      if (mounted && !_closing) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      backgroundColor: const Color(0xFF0E1629),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(18),
+        side: const BorderSide(color: Color(0x4400E5FF)),
+      ),
+      title: const Text(
+        'Pair with Website',
+        style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w800),
+      ),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (_step == 0) ...[
+              const Text(
+                'Enter the short-lived pairing code shown in your Recovery Sentinel web dashboard (or scan its QR code with your camera).',
+                style: TextStyle(fontSize: 12, color: Colors.white70),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _codeCtrl,
+                enabled: !_busy && !_closing,
+                textCapitalization: TextCapitalization.characters,
+                decoration: InputDecoration(
+                  labelText: 'Pairing Code',
+                  hintText: 'RS-XXXX-XXXX-XXXX',
+                  filled: true,
+                  fillColor: const Color(0xFF070C17),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  isDense: true,
+                ),
+              ),
+            ] else if (_step == 1) ...[
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: const Color(0x1400E676),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: const Color(0x4400E676)),
+                ),
+                child: Text(
+                  'Valid pairing session for $_maskedEmail. Confirm the full email below to receive a 6-digit verification OTP.',
+                  style: const TextStyle(fontSize: 12, color: Colors.white),
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _emailCtrl,
+                enabled: !_busy && !_closing,
+                keyboardType: TextInputType.emailAddress,
+                decoration: InputDecoration(
+                  labelText: 'Confirm Account Email',
+                  hintText: 'you@gmail.com',
+                  filled: true,
+                  fillColor: const Color(0xFF070C17),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  isDense: true,
+                ),
+              ),
+            ] else ...[
+              const Text(
+                'Enter the 6-digit Email OTP to verify ownership and bind this device. Optionally confirm your phone number below (matched against active SIM when available).',
+                style: TextStyle(fontSize: 12, color: Colors.white70),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _otpCtrl,
+                enabled: !_busy && !_closing,
+                keyboardType: TextInputType.number,
+                maxLength: 6,
+                decoration: InputDecoration(
+                  labelText: '6-Digit Email OTP',
+                  hintText: '123456',
+                  counterText: '',
+                  filled: true,
+                  fillColor: const Color(0xFF070C17),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _phoneCtrl,
+                enabled: !_busy && !_closing,
+                keyboardType: TextInputType.phone,
+                decoration: InputDecoration(
+                  labelText: 'Device Phone Number (optional)',
+                  hintText: '+919876543210',
+                  helperText: _detectedSims.isNotEmpty
+                      ? 'Active SIM detected — matching number marks SIM_MATCHED.'
+                      : 'Manual entry is marked unverified until carrier SMS OTP is enabled.',
+                  helperMaxLines: 2,
+                  filled: true,
+                  fillColor: const Color(0xFF070C17),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  isDense: true,
+                ),
+              ),
+            ],
+            if (_errorText != null) ...[
+              const SizedBox(height: 10),
+              Text(
+                _errorText!,
+                style: const TextStyle(fontSize: 11.5, color: Colors.redAccent),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: (_busy || _closing) ? null : () => _safePop(),
+          child: const Text('CANCEL'),
+        ),
+        if (_step == 0)
+          FilledButton(
+            onPressed: _busy ? null : _previewCode,
+            child: Text(_busy ? 'CHECKING...' : 'VERIFY CODE'),
+          )
+        else if (_step == 1)
+          FilledButton(
+            onPressed: _busy ? null : _sendPairingOtp,
+            child: Text(_busy ? 'SENDING...' : 'SEND 6-DIGIT OTP'),
+          )
+        else
+          FilledButton(
+            onPressed: _busy ? null : _confirmAndPair,
+            child: Text(_busy ? 'PAIRING...' : 'CONFIRM & PAIR'),
+          ),
       ],
     );
   }

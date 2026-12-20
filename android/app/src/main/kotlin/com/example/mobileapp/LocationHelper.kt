@@ -554,6 +554,255 @@ object LocationHelper {
     private var pendingRecoveryEmail: String = ""
     @Volatile
     private var pendingLoginEmail: String = ""
+    @Volatile
+    private var pendingPairingCode: String = ""
+    @Volatile
+    private var pendingPairingEmail: String = ""
+
+    data class PairingPreviewResult(
+        val ok: Boolean,
+        val sessionId: String,
+        val maskedEmail: String,
+        val expiresAt: String,
+        val message: String
+    )
+
+    data class PairingCompleteResult(
+        val ok: Boolean,
+        val email: String,
+        val deviceId: String,
+        val phoneNumber: String,
+        val phoneVerificationStatus: String,
+        val message: String
+    )
+
+    fun getDetectedSimNumbersList(context: Context): List<String> {
+        return try {
+            val phoneStateGranted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.READ_PHONE_STATE
+            ) == PackageManager.PERMISSION_GRANTED
+            val phoneNumsGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.READ_PHONE_NUMBERS
+                ) == PackageManager.PERMISSION_GRANTED
+            } else {
+                true
+            }
+            if (!phoneStateGranted || !phoneNumsGranted) return emptyList()
+            val subManager =
+                context.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE) as SubscriptionManager
+            val subs = subManager.activeSubscriptionInfoList ?: emptyList()
+            subs.mapNotNull { sub ->
+                try {
+                    val raw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        subManager.getPhoneNumber(sub.subscriptionId)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        sub.number
+                    }
+                    raw?.trim()?.takeIf { it.any(Char::isDigit) }
+                } catch (_: Exception) {
+                    null
+                }
+            }.distinct()
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun previewPairingSession(context: Context, rawCode: String): PairingPreviewResult {
+        val code = rawCode.trim()
+        if (code.isEmpty()) {
+            return PairingPreviewResult(false, "", "", "", "Enter the pairing code shown on the website.")
+        }
+        if (!isNetworkOnline(context)) {
+            return PairingPreviewResult(false, "", "", "", "Internet connection is required to verify pairing code.")
+        }
+        val (rpcCode, rpcBody) = postRpc(
+            "preview_pairing_session",
+            JSONObject().apply { put("p_pairing_code", code) }
+        )
+        if (rpcCode !in 200..299 || rpcBody.isBlank()) {
+            logSupabaseFailure(context, "rpc/preview_pairing_session", rpcCode, rpcBody)
+            return PairingPreviewResult(false, "", "", "", "Unable to verify pairing code (HTTP $rpcCode).")
+        }
+        return try {
+            val obj = if (rpcBody.trimStart().startsWith("[")) {
+                JSONArray(rpcBody).optJSONObject(0) ?: JSONObject()
+            } else {
+                JSONObject(rpcBody)
+            }
+            val ok = obj.optBoolean("ok", false)
+            if (!ok) {
+                PairingPreviewResult(
+                    false,
+                    "",
+                    "",
+                    "",
+                    obj.optString("message", "Invalid or expired pairing code.")
+                )
+            } else {
+                PairingPreviewResult(
+                    ok = true,
+                    sessionId = obj.optString("session_id", ""),
+                    maskedEmail = obj.optString("masked_email", ""),
+                    expiresAt = obj.optString("expires_at", ""),
+                    message = "Pairing session verified."
+                )
+            }
+        } catch (_: Exception) {
+            PairingPreviewResult(false, "", "", "", "Unexpected response from pairing service.")
+        }
+    }
+
+    fun startPairingEmailOtp(
+        context: Context,
+        rawCode: String,
+        rawEmail: String
+    ): BindingResult {
+        pendingPairingCode = ""
+        pendingPairingEmail = ""
+        val code = rawCode.trim()
+        val email = rawEmail.trim().lowercase(Locale.US)
+        val deviceId = getOrCreateImmutableDeviceId(context)
+
+        if (code.isEmpty() || email.isEmpty()) {
+            return BindingResult(false, "", deviceId, "Pairing code and matching account email are required.")
+        }
+        val lockedOwner = getLockedOwnerEmail(context).trim().lowercase(Locale.US)
+        if (lockedOwner.isNotBlank() && !lockedOwner.equals(email, ignoreCase = true)) {
+            return BindingResult(false, "", deviceId, "This device is already bound to another account.")
+        }
+        if (!isNetworkOnline(context)) {
+            return BindingResult(false, "", deviceId, "Internet connection is required to send pairing OTP.")
+        }
+
+        val (rpcCode, rpcBody) = postRpc(
+            "verify_pairing_session_email",
+            JSONObject().apply {
+                put("p_pairing_code", code)
+                put("p_confirm_email", email)
+            }
+        )
+        if (rpcCode !in 200..299 || rpcBody.isBlank()) {
+            logSupabaseFailure(context, "rpc/verify_pairing_session_email", rpcCode, rpcBody)
+            return BindingResult(false, "", deviceId, "Unable to validate pairing email (HTTP $rpcCode).")
+        }
+        try {
+            val obj = if (rpcBody.trimStart().startsWith("[")) {
+                JSONArray(rpcBody).optJSONObject(0) ?: JSONObject()
+            } else {
+                JSONObject(rpcBody)
+            }
+            if (!obj.optBoolean("ok", false)) {
+                return BindingResult(
+                    false,
+                    "",
+                    deviceId,
+                    obj.optString("message", "Email does not match this pairing session.")
+                )
+            }
+        } catch (_: Exception) {
+            return BindingResult(false, "", deviceId, "Invalid pairing verification response.")
+        }
+
+        val otpPayload = JSONObject().apply {
+            put("email", email)
+            put("create_user", true)
+        }
+        val (otpCode, otpBody) = postAuthEndpoint("otp", otpPayload)
+        if (otpCode !in 200..299) {
+            return BindingResult(
+                false,
+                "",
+                deviceId,
+                extractAuthError(otpBody, "Failed to send OTP (HTTP $otpCode)")
+            )
+        }
+        pendingPairingCode = code
+        pendingPairingEmail = email
+        return BindingResult(true, email, deviceId, "6-digit OTP sent to $email")
+    }
+
+    fun completeDevicePairing(
+        context: Context,
+        rawOtp: String,
+        rawPhoneNumber: String
+    ): PairingCompleteResult {
+        val deviceId = getOrCreateImmutableDeviceId(context)
+        val code = pendingPairingCode.trim()
+        val email = pendingPairingEmail.trim().lowercase(Locale.US)
+        val token = rawOtp.trim()
+        val phone = rawPhoneNumber.trim()
+
+        if (code.isEmpty() || email.isEmpty()) {
+            return PairingCompleteResult(
+                false, "", deviceId, "", "UNVERIFIED",
+                "Pairing session expired. Start pairing again."
+            )
+        }
+        if (token.length < 6) {
+            return PairingCompleteResult(
+                false, "", deviceId, "", "UNVERIFIED",
+                "Enter the 6-digit OTP code."
+            )
+        }
+        val verifyRes = verifyEmailOtpToken(context, email, token)
+        if (!verifyRes.ok) {
+            return PairingCompleteResult(false, "", deviceId, "", "UNVERIFIED", verifyRes.message)
+        }
+
+        val simNumbers = getDetectedSimNumbersList(context)
+        val simArr = JSONArray().apply { simNumbers.forEach { put(it) } }
+        val payload = JSONObject().apply {
+            put("p_pairing_code", code)
+            put("p_device_id", deviceId)
+            put("p_device_model", Build.MODEL ?: "Android")
+            if (phone.isNotBlank()) put("p_phone_number", phone) else put("p_phone_number", JSONObject.NULL)
+            put("p_sim_numbers_json", simArr)
+        }
+        val bearer = getValidAuthAccessToken(context)
+        val (rpcCode, rpcBody) = postRpc("complete_device_pairing", payload, bearerToken = bearer)
+        if (rpcCode !in 200..299 || rpcBody.isBlank()) {
+            clearBoundEmail(context)
+            logSupabaseFailure(context, "rpc/complete_device_pairing", rpcCode, rpcBody)
+            return PairingCompleteResult(
+                false, "", deviceId, "", "UNVERIFIED",
+                "Failed to complete device pairing (HTTP $rpcCode)."
+            )
+        }
+        return try {
+            val obj = if (rpcBody.trimStart().startsWith("[")) {
+                JSONArray(rpcBody).optJSONObject(0) ?: JSONObject()
+            } else {
+                JSONObject(rpcBody)
+            }
+            if (!obj.optBoolean("ok", false)) {
+                clearBoundEmail(context)
+                PairingCompleteResult(
+                    false, "", deviceId, "", "UNVERIFIED",
+                    obj.optString("message", "Device pairing was rejected.")
+                )
+            } else {
+                pendingPairingCode = ""
+                pendingPairingEmail = ""
+                setBoundEmail(context, email)
+                PairingCompleteResult(
+                    ok = true,
+                    email = email,
+                    deviceId = obj.optString("device_id", deviceId),
+                    phoneNumber = obj.optString("phone_number", phone),
+                    phoneVerificationStatus = obj.optString("phone_verification_status", "UNVERIFIED"),
+                    message = obj.optString("message", "Device paired successfully.")
+                )
+            }
+        } catch (_: Exception) {
+            clearBoundEmail(context)
+            PairingCompleteResult(false, "", deviceId, "", "UNVERIFIED", "Unexpected pairing response.")
+        }
+    }
 
     data class BiometricRecoveryStartResult(
         val ok: Boolean,
@@ -1015,23 +1264,8 @@ object LocationHelper {
                 }
             }
 
-            // 2. Ensure this email is not already bound to a different device_id
-            val (emailCode, emailRows) = querySupabaseRows(
-                SUPABASE_BINDINGS_TABLE,
-                "bound_email=eq.$encodedEmail&select=device_id,bound_email"
-            )
-            if (emailCode in 200..299 && emailRows != null && emailRows.length() > 0) {
-                val existingRow = emailRows.optJSONObject(0)
-                val remoteDeviceId = existingRow?.optString("device_id", "").orEmpty().trim()
-                if (remoteDeviceId.isNotBlank() && remoteDeviceId != deviceId) {
-                    return BindingResult(
-                        ok = false,
-                        email = "",
-                        deviceId = deviceId,
-                        message = "This email is already bound to another device."
-                    )
-                }
-            }
+            // 2. Multiple devices per verified email are allowed;
+            //    only device_id -> single owner email immutability is enforced above.
 
             // 3. Insert immutable (device_id, bound_email) binding if not yet registered
             val alreadyMatches = (devCode in 200..299 && devRows != null && devRows.length() > 0)
